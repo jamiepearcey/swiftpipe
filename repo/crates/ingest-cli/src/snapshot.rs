@@ -149,6 +149,7 @@ mod tests {
             date: None,
             currency: Some("EUR".into()),
             amount,
+            exact_amount: None,
         }
     }
 

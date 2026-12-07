@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use arrow::array::{
-    ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    ArrayRef, Decimal128Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-use ingest_core::{CashStatement, SecurityEvent};
+use ingest_core::{CashStatement, Decimal, SecurityEvent};
 use parquet::arrow::ArrowWriter;
 
 use crate::fields::FieldRow;
@@ -165,18 +165,48 @@ pub fn security_event_batch(events: &[(i64, &SecurityEvent)]) -> Result<RecordBa
     )
 }
 
+// The cash ledger stores Decimal(28,8). A wire value with nonzero digits
+// outside that scale remains in the raw message and has no exact posting amount.
+fn cash_units(amount: Decimal) -> Option<i128> {
+    let normalized = amount.normalize();
+    let lift = 8_u32.checked_sub(normalized.scale())?;
+    let units = normalized.mantissa().checked_mul(10_i128.pow(lift))?;
+    (units.unsigned_abs() < 10_u128.pow(28)).then_some(units)
+}
+
+fn cash_column(
+    batch: RecordBatch,
+    name: &str,
+    amounts: impl Iterator<Item = Option<Decimal>>,
+) -> Result<RecordBatch> {
+    let mut fields: Vec<Field> = batch.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
+    fields.push(Field::new(name, DataType::Decimal128(28, 8), true));
+    let mut cols = batch.columns().to_vec();
+    let units: Decimal128Array = amounts.map(|amount| amount.and_then(cash_units)).collect();
+    cols.push(Arc::new(units.with_precision_and_scale(28, 8)?));
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
+}
+
 pub fn cash_statement_batch(statements: &[&CashStatement]) -> Result<RecordBatch> {
     let owned: Vec<CashStatement> = statements.iter().map(|s| (*s).clone()).collect();
-    contract_shape(ingest_parquet::cash_statements_batch(&owned)?, None)
+    let batch = contract_shape(ingest_parquet::cash_statements_batch(&owned)?, None)?;
+    let batch = cash_column(batch, "opening_exact", owned.iter().map(|s| {
+        s.opening_balance.as_ref().and_then(|b| b.exact_amount.map(|a| b.direction.apply_to_cash(a)))
+    }))?;
+    cash_column(batch, "closing_exact", owned.iter().map(|s| {
+        s.closing_balance.as_ref().and_then(|b| b.exact_amount.map(|a| b.direction.apply_to_cash(a)))
+    }))
 }
 
 pub fn cash_entry_batch(statements: &[&CashStatement]) -> Result<RecordBatch> {
     let owned: Vec<CashStatement> = statements.iter().map(|s| (*s).clone()).collect();
     let seq: Vec<i64> = owned
         .iter()
-        .flat_map(|s| (0..s.entries.len() as i64).collect::<Vec<_>>())
+        .flat_map(|s| 0..s.entries.len() as i64)
         .collect();
-    contract_shape(ingest_parquet::cash_entries_batch(&owned)?, Some(seq))
+    let batch = contract_shape(ingest_parquet::cash_entries_batch(&owned)?, Some(seq))?;
+    cash_column(batch, "signed_amount_exact", owned.iter().flat_map(|s| s.entries.iter())
+        .map(|e| e.exact_amount.map(|a| e.direction.apply_to_cash(a))))
 }
 
 pub fn to_parquet(batch: &RecordBatch) -> Result<Vec<u8>> {
@@ -190,6 +220,7 @@ pub fn to_parquet(batch: &RecordBatch) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::Array;
     use ingest_core::{CashEntry, Direction};
 
     fn names(b: &RecordBatch) -> Vec<(String, bool)> {
@@ -206,19 +237,31 @@ mod tests {
             source: "custodian:BANKGB22XXX".into(),
             message_id: "m-1".into(),
             message_type: "MT940".into(),
-            entries: vec![CashEntry::default(), CashEntry { direction: Direction::Debit, ..Default::default() }],
+            entries: vec![
+                CashEntry::default(),
+                CashEntry {
+                    direction: Direction::Debit,
+                    exact_amount: ingest_core::parse_cash_magnitude("9007199254740992.00000001"),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
         let e = cash_entry_batch(&[&st]).unwrap();
         let n = names(&e);
         assert_eq!(n[0], ("source_id".into(), false));
         assert_eq!(n[13], ("row_seq".into(), false));
-        assert_eq!(n.len(), 14);
+        assert_eq!(n[14], ("signed_amount_exact".into(), true));
+        assert_eq!(n.len(), 15);
         assert_eq!(e.num_rows(), 2);
         let seq = e.column(13).as_any().downcast_ref::<Int64Array>().unwrap();
         assert_eq!((seq.value(0), seq.value(1)), (0, 1));
+        let exact = e.column(14).as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert!(exact.is_null(0));
+        assert_eq!(exact.value(1), -900719925474099200000001);
+        assert!(cash_units(ingest_core::parse_cash_magnitude("0.000000001").unwrap()).is_none());
         let s = cash_statement_batch(&[&st]).unwrap();
-        assert_eq!(names(&s).len(), 7);
+        assert_eq!(names(&s).len(), 9);
         assert_eq!(names(&s)[0].0, "source_id");
         let ev = SecurityEvent::default();
         let b = security_event_batch(&[(0, &ev), (1, &ev)]).unwrap();

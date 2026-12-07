@@ -120,12 +120,14 @@ fn parse_balance(s: &str) -> Option<Balance> {
     }
     let date = yymmdd_to_iso(&rest[0..6]);
     let currency = rest[6..9].to_string();
-    let amount = parse_amount(&rest[9..])?;
+    let raw_amount = &rest[9..];
+    let amount = parse_amount(raw_amount)?;
     Some(Balance {
         direction: dir,
         date,
         currency: Some(currency),
         amount,
+        exact_amount: ingest_core::parse_cash_magnitude(&raw_amount.replace(',', ".")),
     })
 }
 
@@ -204,6 +206,7 @@ fn parse_statement_line(s: &str) -> Option<CashEntry> {
         direction: dir,
         amount,
         signed_amount: dir.sign() * amount,
+        exact_amount: ingest_core::parse_cash_magnitude(&rest[..n_idx].replace(',', ".")),
         transaction_type,
         customer_ref,
         bank_ref,

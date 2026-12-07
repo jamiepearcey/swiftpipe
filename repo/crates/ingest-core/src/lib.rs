@@ -91,6 +91,20 @@ pub trait SecuritySource {
 // APIs all produce these.
 // ---------------------------------------------------------------------------
 
+pub use rust_decimal::Decimal;
+
+/// Parse a retained bank magnitude without rounding it or interpreting an invalid field as zero.
+pub fn parse_cash_magnitude(amount: &str) -> Option<Decimal> {
+    let amount = amount.trim();
+    if amount.is_empty()
+        || !amount.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || !amount.bytes().any(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Decimal::from_str_exact(amount).ok()
+}
+
 /// Direction of a cash movement / balance. Reversal variants carry the sign of
 /// the movement they reverse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -106,6 +120,13 @@ pub enum Direction {
 }
 
 impl Direction {
+    pub fn apply_to_cash(self, amount: Decimal) -> Decimal {
+        match self {
+            Self::Credit | Self::ReversalDebit => amount,
+            Self::Debit | Self::ReversalCredit => -amount,
+        }
+    }
+
     /// Multiplier for the effect on the account balance (credit +, debit −).
     pub fn sign(self) -> f64 {
         match self {
@@ -131,6 +152,9 @@ pub struct Balance {
     pub date: Option<String>,
     pub currency: Option<String>,
     pub amount: f64,
+    /// Exact amount retained from the statement.
+    #[serde(skip)]
+    pub exact_amount: Option<Decimal>,
 }
 
 impl Balance {
@@ -150,6 +174,9 @@ pub struct CashEntry {
     pub amount: f64,
     /// Effect on the balance (credit +, debit −) — what P&L/recon sums.
     pub signed_amount: f64,
+    /// Exact absolute amount retained from the statement. The direction supplies its sign.
+    #[serde(skip)]
+    pub exact_amount: Option<Decimal>,
     /// Bank transaction type code (e.g. TRF, CHG, DIV, INT).
     pub transaction_type: Option<String>,
     pub customer_ref: Option<String>,

@@ -279,6 +279,7 @@ mod tests {
                 direction: Direction::Credit,
                 amount: 20_000.0,
                 signed_amount: 20_000.0,
+                exact_amount: None,
                 transaction_type: Some("TRF".into()),
                 customer_ref: Some("REF1".into()),
                 ..Default::default()

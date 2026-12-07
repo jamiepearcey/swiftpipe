@@ -83,10 +83,11 @@ fn parse_stmt(stmt: Node, prefix: &str, idx: usize) -> CashStatement {
 fn parse_balance(bal: Node) -> (String, Balance) {
     let code = text(bal, "Cd").unwrap_or_default();
     let amt = find(bal, "Amt");
-    let amount = amt
-        .and_then(|n| n.text())
+    let wire_amount = amt.and_then(|n| n.text());
+    let amount = wire_amount
         .and_then(|t| t.trim().parse::<f64>().ok())
         .unwrap_or(0.0);
+    let exact_amount = wire_amount.and_then(ingest_core::parse_cash_magnitude);
     let currency = amt.and_then(|n| n.attribute("Ccy")).map(str::to_string);
     let direction = match text(bal, "CdtDbtInd").as_deref() {
         Some("DBIT") => Direction::Debit,
@@ -102,16 +103,18 @@ fn parse_balance(bal: Node) -> (String, Balance) {
             date,
             currency,
             amount,
+            exact_amount,
         },
     )
 }
 
 fn parse_entry(ntry: Node) -> CashEntry {
     let amt = find(ntry, "Amt");
-    let amount = amt
-        .and_then(|n| n.text())
+    let wire_amount = amt.and_then(|n| n.text());
+    let amount = wire_amount
         .and_then(|t| t.trim().parse::<f64>().ok())
         .unwrap_or(0.0);
+    let exact_amount = wire_amount.and_then(ingest_core::parse_cash_magnitude);
     let base = match text(ntry, "CdtDbtInd").as_deref() {
         Some("DBIT") => Direction::Debit,
         _ => Direction::Credit,
@@ -135,6 +138,7 @@ fn parse_entry(ntry: Node) -> CashEntry {
         direction,
         amount,
         signed_amount: direction.sign() * amount,
+        exact_amount,
         transaction_type,
         customer_ref,
         bank_ref,
